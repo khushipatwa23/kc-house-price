@@ -1,0 +1,26 @@
+{
+ "table": [
+  {
+   "Model": "Neural network (final)",
+   "Training R\u00b2": 0.928,
+   "Unseen-test R\u00b2": 0.921,
+   "Gap": 0.006,
+   "Unseen-test % error": "11.0%"
+  },
+  {
+   "Model": "Gradient boosting (CatBoost family)",
+   "Training R\u00b2": 0.946,
+   "Unseen-test R\u00b2": 0.903,
+   "Gap": 0.043,
+   "Unseen-test % error": "11.3%"
+  },
+  {
+   "Model": "Neural network on a LOCKED test set (15%, set aside before any tuning, scored once)",
+   "Training R\u00b2": 0.938,
+   "Unseen-test R\u00b2": 0.925,
+   "Gap": 0.012,
+   "Unseen-test % error": "11.0%"
+  }
+ ],
+ "text": "All scores are on **unseen houses** (5 test folds, split by property so no house is in both training and test). The neural network scores almost the same on training and unseen houses (gap 0.006), so it is **not overfitting**. Gradient boosting fits the training houses more closely but drops 0.043 on unseen houses. On future sales (trained to Feb 2015, tested on Mar\u2013May 2015) the network scores R\u00b2 0.911. Overfitting is prevented by L2 weight decay, early stopping, the linear 'wide' path and averaging 5 networks."
+}

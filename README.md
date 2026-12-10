@@ -18,7 +18,7 @@ streamlit run app.py
 ```
 The site opens at http://localhost:8501.
 
-**Keep these files together:** `app.py`, `predictor.py`, `housing_features.py`, `house_price_model.joblib`, `house_price_model_meta.json`, `zip_defaults.csv`, `map_sample.csv`, `error_band.json` and the `figures/` folder.
+**Keep these files together:** `app.py`, `predictor.py`, `housing_features.py`, `house_price_model.joblib`, `house_price_model_meta.json`, `zip_defaults.csv`, `map_sample.csv`, `error_band.json`, `overfit.json` and the `figures/` folder.
 
 **scikit-learn version:** the model was saved with scikit-learn 1.9.1, and loading it with a different version may fail or warn. `requirements.txt` pins that version. The model was built with Python 3.13.
 

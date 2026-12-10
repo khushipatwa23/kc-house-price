@@ -84,3 +84,9 @@ def validate(house: dict) -> list:
     if house["bedrooms"] > 8:
         w.append("More than 8 bedrooms is very rare in the data.")
     return w
+
+
+def fallback_estimate(house: dict, zip_defaults: pd.DataFrame) -> float:
+    """Backup used only if the neural network cannot be loaded: zipcode median price per sq ft x living area.
+    Much less accurate than the model (it ignores quality, age, view, etc.)."""
+    return float(zip_defaults.loc[int(house["zipcode"]), "median_ppsf"] * float(house["sqft_living"]))

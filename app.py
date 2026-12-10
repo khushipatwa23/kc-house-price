@@ -11,8 +11,8 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-from predictor import (DATA_END, DATA_START, build_input, load_model, load_zip_defaults,
-                       predict_price, validate)
+from predictor import (DATA_END, DATA_START, build_input, fallback_estimate, load_model,
+                       load_zip_defaults, predict_price, validate)
 
 HERE = Path(__file__).parent
 FIG = HERE / "figures"
@@ -23,7 +23,11 @@ st.set_page_config(page_title="King County House Price Estimator", page_icon="�
 
 @st.cache_resource
 def get_model():
-    return load_model()
+    """Load the neural network once. Returns (model, error message or None)."""
+    try:
+        return load_model(), None
+    except Exception as e:  # e.g. scikit-learn version mismatch on the server
+        return None, f"{type(e).__name__}: {e}"
 
 
 @st.cache_data
@@ -52,7 +56,7 @@ st.sidebar.title("🏠 House Price Estimator")
 st.sidebar.caption("King County, Washington (Seattle area)")
 page = st.sidebar.radio("Go to", ["Estimate a price", "Market insights", "Model performance", "About & limitations"])
 st.sidebar.divider()
-st.sidebar.metric("Model accuracy (CV R²)", f"{META['cv_R2']:.3f}")
+st.sidebar.metric("Accuracy on unseen houses (R²)", f"{META['cv_R2']:.3f}")
 st.sidebar.metric("Typical error", f"{META['cv_MAPE_pct']:.1f}% of price")
 st.sidebar.caption("Wide & Deep neural network trained on 21,613 sales, May 2014 – May 2015.")
 
@@ -117,8 +121,21 @@ if page == "Estimate a price":
                      condition=condition, view=view, waterfront=waterfront,
                      sqft_living15=sqft_living15, sqft_lot15=sqft_lot15)
         X = build_input(house, zips)
-        price, low, high = predict_price(get_model(), X)
+        model, load_error = get_model()
         zrow = zips.loc[zipcode]
+        if model is None:
+            st.error("The neural-network model could not be loaded, so this is a simple backup estimate "
+                     "(zipcode median price per sq ft x living area). It ignores quality, age and view. "
+                     f"Details: {load_error}")
+            price = fallback_estimate(house, zips)
+            low, high = price * 0.75, price * 1.25
+        else:
+            try:
+                price, low, high = predict_price(model, X)
+            except Exception as e:
+                st.error(f"Prediction failed ({type(e).__name__}); showing the backup estimate instead.")
+                price = fallback_estimate(house, zips)
+                low, high = price * 0.75, price * 1.25
 
         st.divider()
         m1, m2, m3 = st.columns(3)
@@ -189,12 +206,18 @@ elif page == "Market insights":
 elif page == "Model performance":
     st.title("Model performance")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("R² (5-fold CV)", f"{META['cv_R2']:.3f}")
+    c1.metric("Test R² (unseen houses)", f"{META['cv_R2']:.3f}", help="Average over 5 test folds, split by property: no house is in both training and test")
     c2.metric("Average error (MAE)", money(META["cv_MAE_usd"]))
     c3.metric("Average % error (MAPE)", f"{META['cv_MAPE_pct']:.1f}%")
     c4.metric("R² on future sales", f"{META['time_test_R2']:.3f}", help="Trained up to Feb 2015, tested on Mar–May 2015")
 
-    st.subheader("Model comparison (same features, same 5 grouped folds)")
+    st.subheader("Is it overfitting? Training vs unseen-test accuracy")
+    OF = json.loads((HERE / "overfit.json").read_text())
+    st.dataframe(pd.DataFrame(OF["table"]), hide_index=True)
+    st.markdown(OF["text"])
+    fig("overfitting_train_vs_test")
+
+    st.subheader("Model comparison on unseen test houses (same features, same 5 grouped test folds)")
     comp = pd.DataFrame([
         ["Wide & Deep neural network (final)", 0.9215, 11.01],
         ["NN + residual boosting", 0.9219, 10.95],
@@ -206,7 +229,7 @@ elif page == "Model performance":
         ["Extra Trees", 0.8892, 11.51],
         ["SVR", 0.8812, 11.19],
         ["Random Forest", 0.8769, 11.83],
-    ], columns=["Model", "CV R²", "MAPE %"])
+    ], columns=["Model", "Test R²", "Test MAPE %"])
     st.dataframe(comp, hide_index=True)
     st.caption("On an identical train/test split, a separately tuned CatBoost model and this network were tied "
                "(each won one of the two evaluation sets by about 0.005 R²).")
