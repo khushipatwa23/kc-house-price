@@ -11,10 +11,96 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-from predictor import (DATA_END, DATA_START, build_input, fallback_estimate, load_model,
-                       load_zip_defaults, predict_price, validate)
+import joblib
 
 HERE = Path(__file__).parent
+
+# ---------------------------------------------------------------- prediction helpers
+
+MODEL_PATH = HERE / "house_price_model.joblib"
+ZIP_PATH = HERE / "zip_defaults.csv"
+
+# The model learned prices from May 2014 to May 2015 sales.
+DATA_START = dt.date(2014, 5, 2)
+DATA_END = dt.date(2015, 5, 27)
+INPUT_COLUMNS = ["date", "bedrooms", "bathrooms", "sqft_living", "sqft_lot", "floors", "waterfront",
+                 "view", "condition", "grade", "sqft_above", "sqft_basement", "yr_built", "yr_renovated",
+                 "zipcode", "lat", "long", "sqft_living15", "sqft_lot15"]
+
+
+def load_model():
+    return joblib.load(MODEL_PATH)
+
+
+def load_zip_defaults():
+    return pd.read_csv(ZIP_PATH).set_index("zipcode")
+
+
+def build_input(house: dict, zip_defaults: pd.DataFrame) -> pd.DataFrame:
+    """Turn the form values into the raw columns the model expects.
+
+    Missing neighbourhood values (lat/long, neighbours' sizes) fall back to the
+    zipcode's typical values. sqft_above is derived from living area minus basement.
+    """
+    z = zip_defaults.loc[int(house["zipcode"])]
+    sale_date = house.get("sale_date") or DATA_END
+    sqft_living = float(house["sqft_living"])
+    sqft_basement = float(min(house.get("sqft_basement", 0), sqft_living))
+    row = {
+        "date": pd.Timestamp(sale_date).strftime("%Y%m%dT000000"),
+        "bedrooms": int(house["bedrooms"]),
+        "bathrooms": float(house["bathrooms"]),
+        "sqft_living": sqft_living,
+        "sqft_lot": float(house["sqft_lot"]),
+        "floors": float(house["floors"]),
+        "waterfront": int(bool(house.get("waterfront", 0))),
+        "view": int(house.get("view", 0)),
+        "condition": int(house.get("condition", 3)),
+        "grade": int(house.get("grade", 7)),
+        "sqft_above": sqft_living - sqft_basement,
+        "sqft_basement": sqft_basement,
+        "yr_built": int(house["yr_built"]),
+        "yr_renovated": int(house.get("yr_renovated") or 0),
+        "zipcode": int(house["zipcode"]),
+        "lat": float(house.get("lat") or z["lat"]),
+        "long": float(house.get("long") or z["long"]),
+        "sqft_living15": float(house.get("sqft_living15") or z["sqft_living15"]),
+        "sqft_lot15": float(house.get("sqft_lot15") or z["sqft_lot15"]),
+    }
+    return pd.DataFrame([row])[INPUT_COLUMNS]
+
+
+# 80% range from the model's cross-validated errors: in 80% of held-out sales the
+# actual price was between 0.843x and 1.174x the prediction (error_band.json).
+BAND_LOW, BAND_HIGH = 0.843, 1.174
+
+
+def predict_price(model, X: pd.DataFrame):
+    price = float(model.predict(X)[0])
+    return price, price * BAND_LOW, price * BAND_HIGH
+
+
+def validate(house: dict) -> list:
+    """Return a list of warnings for unusual inputs (prediction still runs)."""
+    w = []
+    if house["sqft_living"] > 8000:
+        w.append("Living area above 8,000 sq ft is rare in the training data; the estimate is less reliable.")
+    if house.get("sqft_basement", 0) > house["sqft_living"]:
+        w.append("Basement area is larger than total living area; it was capped at the living area.")
+    if house.get("yr_renovated") and house["yr_renovated"] < house["yr_built"]:
+        w.append("Renovation year is before the build year.")
+    if house["grade"] >= 12 or house.get("waterfront"):
+        w.append("Luxury and waterfront homes are rare in the data; expect a wider error range.")
+    if house["bedrooms"] > 8:
+        w.append("More than 8 bedrooms is very rare in the data.")
+    return w
+
+
+def fallback_estimate(house: dict, zip_defaults: pd.DataFrame) -> float:
+    """Backup used only if the neural network cannot be loaded: zipcode median price per sq ft x living area.
+    Much less accurate than the model (it ignores quality, age, view, etc.)."""
+    return float(zip_defaults.loc[int(house["zipcode"]), "median_ppsf"] * float(house["sqft_living"]))
+
 FIG = HERE / "figures"
 META = json.loads((HERE / "house_price_model_meta.json").read_text())
 
@@ -140,7 +226,7 @@ if page == "Estimate a price":
         st.divider()
         m1, m2, m3 = st.columns(3)
         m1.metric("Estimated price", money(price))
-        m2.metric("Likely range (80%)", f"{money(low)} – {money(high)}")
+        m2.metric("Likely range (80%)", f"${low/1000:,.0f}k – ${high/1000:,.0f}k")
         m3.metric("Price per sq ft", money(price / sqft_living),
                   delta=f"{price / sqft_living - zrow.median_ppsf:+,.0f} vs zipcode median", delta_color="off")
         for w in validate(house):
@@ -217,8 +303,32 @@ elif page == "Model performance":
     st.markdown(OF["text"])
     fig("overfitting_train_vs_test")
 
-    st.subheader("Model comparison on unseen test houses (same features, same 5 grouped test folds)")
-    comp = pd.DataFrame([
+    st.subheader("All course models compared (same features, same validation strategy)")
+    st.markdown("Each model's hyperparameters were chosen by **5-fold grouped cross-validation on 85% of the data**. "
+                "The chosen configuration was then scored **once on a locked 15% test set** that was never used for "
+                "selection or tuning.")
+    cm = pd.read_csv(HERE / "course_models.csv")
+    cm = cm[["model", "chosen configuration", "best CV R² (dev)", "TEST R²", "TEST MAE", "TEST MAPE %",
+             "overfit gap (train − test R²)"]].rename(columns={
+        "model": "Model", "chosen configuration": "Chosen configuration", "best CV R² (dev)": "Best CV R²",
+        "TEST R²": "Locked-test R²", "TEST MAE": "Test MAE ($)", "TEST MAPE %": "Test MAPE %",
+        "overfit gap (train − test R²)": "Train − test gap"})
+    st.dataframe(cm.style.format({"Best CV R²": "{:.4f}", "Locked-test R²": "{:.4f}", "Test MAE ($)": "{:,.0f}",
+                                  "Test MAPE %": "{:.2f}", "Train − test gap": "{:+.3f}"}), hide_index=True)
+    fig("course_model_comparison")
+    st.markdown("**Key observations:** the neural network is best on both the CV and the locked test. Polynomial "
+                "regression is a close second, showing that most of the remaining signal is in feature "
+                "interactions. The linear models (OLS, Ridge, Lasso, Bayesian Ridge) are stable at about 0.91. Tree "
+                "models overfit heavily: Random Forest's train–test gap is 0.11. K-Means, GMM and PCA features did "
+                "not improve any model.")
+
+    st.subheader("Residual analysis (final model, locked test set)")
+    fig("residual_analysis")
+    st.caption("Residuals are centred on zero and roughly symmetric on the log scale. 60% of test houses are "
+               "priced within ±10% and 87% within ±20%. The largest errors are scattered, not concentrated in one area.")
+
+    with st.expander("Other experiments: stacking, boosting, SVR, Extra Trees (5 grouped test folds)"):
+      comp = pd.DataFrame([
         ["Wide & Deep neural network (final)", 0.9215, 11.01],
         ["NN + residual boosting", 0.9219, 10.95],
         ["Stacked NN 80% + gradient boosting 20%", 0.9211, 10.92],
@@ -229,12 +339,11 @@ elif page == "Model performance":
         ["Extra Trees", 0.8892, 11.51],
         ["SVR", 0.8812, 11.19],
         ["Random Forest", 0.8769, 11.83],
-    ], columns=["Model", "Test R²", "Test MAPE %"])
-    st.dataframe(comp, hide_index=True)
-    st.caption("On an identical train/test split, a separately tuned CatBoost model and this network were tied "
-               "(each won one of the two evaluation sets by about 0.005 R²).")
-
-    fig("model_comparison")
+      ], columns=["Model", "Test R²", "Test MAPE %"])
+      st.dataframe(comp, hide_index=True)
+      st.caption("On an identical train/test split, a separately tuned CatBoost model and this network were tied "
+                 "(each won one of the two evaluation sets by about 0.005 R²).")
+      fig("model_comparison")
     c1, c2 = st.columns(2)
     with c1:
         st.subheader("Most important inputs")
@@ -275,6 +384,20 @@ limits of using historical data in changing markets.
 - **Rare homes are harder.** Luxury, waterfront and very large homes have few sales to learn from, so their
   estimates are less reliable.
 - **Assessor ratings are coarse.** Grade, condition and view may be out of date; interior quality isn't captured.
+
+### Intended use
+An educational tool showing how location, size and quality drive King County house prices in 2014–15. It suits
+exploring "what if" questions (for example, how much a better grade or a different zipcode changes the price). It must
+not be used to value, buy, sell, lend against or insure a real property.
+
+### Ethical considerations
+- **Location can stand in for protected characteristics.** Zipcode and neighbourhood prices partly reflect historical
+  patterns such as redlining and segregation. A model that learns them can reproduce past inequalities, so it
+  should never be used for lending or insurance decisions.
+- **Privacy:** the data contains real home coordinates and sale prices. They are public record and published under
+  CC0, but the app shows only a sample on the map and stores nothing that users enter.
+- **Over-trust:** every estimate is shown with its 80% range, and warnings appear for unusual homes, so a
+  single number isn't mistaken for a precise valuation.
 
 *This estimate is for educational purposes and is not a property valuation.*
 """)

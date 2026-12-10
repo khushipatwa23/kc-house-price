@@ -183,3 +183,41 @@ class WideDeepRegressor(BaseEstimator, RegressorMixin):
         deep = np.mean([m.predict(X) for m in self.deep_], axis=0)
         return self.wide_.predict(X) + self.r_mean_ + self.r_std_ * deep
 
+
+
+class LocationClusters(BaseEstimator, TransformerMixin):
+    """Unsupervised location clusters learned from training coordinates only.
+
+    method="kmeans": adds one-hot K-Means cluster membership (hard neighbourhoods).
+    method="gmm":    adds Gaussian Mixture membership probabilities (soft neighbourhoods).
+    Used in the model-experiments notebook to test whether clustering adds value.
+    """
+
+    def __init__(self, method="kmeans", k=30, random_state=0):
+        self.method = method
+        self.k = k
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        from sklearn.cluster import KMeans
+        from sklearn.mixture import GaussianMixture
+        C = X[["lat", "long"]].to_numpy()
+        if self.method == "kmeans":
+            self.model_ = KMeans(n_clusters=self.k, n_init=5, random_state=self.random_state).fit(C)
+        else:
+            self.model_ = GaussianMixture(n_components=self.k, covariance_type="full",
+                                          random_state=self.random_state).fit(C)
+        return self
+
+    def transform(self, X):
+        C = X[["lat", "long"]].to_numpy()
+        out = X.copy()
+        if self.method == "kmeans":
+            lab = self.model_.predict(C)
+            for j in range(self.k):
+                out[f"km{j}"] = (lab == j).astype(float)
+        else:
+            P = self.model_.predict_proba(C)
+            for j in range(self.k):
+                out[f"gmm{j}"] = P[:, j]
+        return out
