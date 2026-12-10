@@ -1,0 +1,257 @@
+"""King County house price estimator (Wide & Deep neural network).
+
+Run with:  streamlit run app.py
+"""
+import datetime as dt
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pydeck as pdk
+import streamlit as st
+
+from predictor import (DATA_END, DATA_START, build_input, load_model, load_zip_defaults,
+                       predict_price, validate)
+
+HERE = Path(__file__).parent
+FIG = HERE / "figures"
+META = json.loads((HERE / "house_price_model_meta.json").read_text())
+
+st.set_page_config(page_title="King County House Price Estimator", page_icon="🏠", layout="wide")
+
+
+@st.cache_resource
+def get_model():
+    return load_model()
+
+
+@st.cache_data
+def get_zips():
+    return load_zip_defaults()
+
+
+@st.cache_data
+def get_map_sample():
+    return pd.read_csv(HERE / "map_sample.csv")
+
+
+def money(x):
+    return f"${x:,.0f}"
+
+
+def fig(name, caption=None):
+    matches = sorted(FIG.glob(f"*_{name}.png"))
+    if matches:
+        st.image(str(matches[0]), caption=caption)
+
+
+zips = get_zips()
+
+st.sidebar.title("🏠 House Price Estimator")
+st.sidebar.caption("King County, Washington (Seattle area)")
+page = st.sidebar.radio("Go to", ["Estimate a price", "Market insights", "Model performance", "About & limitations"])
+st.sidebar.divider()
+st.sidebar.metric("Model accuracy (CV R²)", f"{META['cv_R2']:.3f}")
+st.sidebar.metric("Typical error", f"{META['cv_MAPE_pct']:.1f}% of price")
+st.sidebar.caption("Wide & Deep neural network trained on 21,613 sales, May 2014 – May 2015.")
+
+# ---------------------------------------------------------------- estimate
+if page == "Estimate a price":
+    st.title("Estimate a house price")
+    st.write("Describe the house and its location. The model returns an estimated sale price and the range "
+             "in which 80% of similar past sales fell.")
+
+    st.subheader("Location")
+    c1, c2 = st.columns([2, 1])
+    zip_labels = {z: f"{z}  ·  median price {money(r.median_price)}  ·  {int(r.sales)} sales"
+                  for z, r in zips.sort_index().iterrows()}
+    zipcode = c1.selectbox("Zipcode", list(zip_labels), index=list(zip_labels).index(98115),
+                           format_func=lambda z: zip_labels[z])
+    sale_date = c2.date_input("Sale date", value=DATA_END, min_value=DATA_START, max_value=DATA_END,
+                              help="The model only knows prices from May 2014 to May 2015.")
+    with st.expander("Exact location (optional, improves accuracy)"):
+        l1, l2 = st.columns(2)
+        lat = l1.number_input("Latitude", value=float(zips.loc[zipcode, "lat"]), min_value=47.15,
+                              max_value=47.78, step=0.001, format="%.4f", key=f"lat_{zipcode}")
+        lon = l2.number_input("Longitude", value=float(zips.loc[zipcode, "long"]), min_value=-122.52,
+                              max_value=-121.31, step=0.001, format="%.4f", key=f"lon_{zipcode}")
+        st.caption("Defaults to the centre of the zipcode.")
+
+    with st.form("house"):
+        st.subheader("Size and rooms")
+        c1, c2, c3, c4 = st.columns(4)
+        sqft_living = c1.number_input("Living area (sq ft)", 300, 14000, 1800, step=50)
+        sqft_basement = c2.number_input("Of which basement (sq ft)", 0, 5000, 0, step=50)
+        sqft_lot = c3.number_input("Lot size (sq ft)", 500, 1_700_000, 6000, step=100)
+        floors = c4.selectbox("Floors", [1.0, 1.5, 2.0, 2.5, 3.0, 3.5], index=0)
+        c1, c2, c3, c4 = st.columns(4)
+        bedrooms = c1.number_input("Bedrooms", 0, 11, 3)
+        bathrooms = c2.number_input("Bathrooms", 0.0, 8.0, 2.0, step=0.25)
+        yr_built = c3.number_input("Year built", 1900, 2015, 1970)
+        yr_renovated = c4.number_input("Year renovated (0 = never)", 0, 2015, 0)
+
+        st.subheader("Quality")
+        c1, c2, c3, c4 = st.columns(4)
+        grade = c1.slider("Construction grade", 1, 13, 7, help="King County scale: 7 = average, 11+ = luxury")
+        condition = c2.slider("Condition", 1, 5, 3, help="1 = poor, 3 = average, 5 = very good")
+        view = c3.slider("View rating", 0, 4, 0, help="0 = no view, 4 = excellent")
+        waterfront = c4.checkbox("Waterfront")
+
+        with st.expander("Neighbouring homes (optional)"):
+            n1, n2 = st.columns(2)
+            sqft_living15 = n1.number_input("Average living area of the 15 nearest homes", 0, 7000,
+                                            int(zips.loc[zipcode, "sqft_living15"]), step=50,
+                                            key=f"l15_{zipcode}")
+            sqft_lot15 = n2.number_input("Average lot size of the 15 nearest homes", 0, 900_000,
+                                         int(zips.loc[zipcode, "sqft_lot15"]), step=100,
+                                         key=f"lot15_{zipcode}")
+            st.caption("Defaults to the zipcode's typical values.")
+
+        submitted = st.form_submit_button("Estimate price", type="primary")
+
+    if submitted:
+        house = dict(zipcode=zipcode, sale_date=sale_date, lat=lat, long=lon, sqft_living=sqft_living,
+                     sqft_basement=sqft_basement, sqft_lot=sqft_lot, floors=floors, bedrooms=bedrooms,
+                     bathrooms=bathrooms, yr_built=yr_built, yr_renovated=yr_renovated, grade=grade,
+                     condition=condition, view=view, waterfront=waterfront,
+                     sqft_living15=sqft_living15, sqft_lot15=sqft_lot15)
+        X = build_input(house, zips)
+        price, low, high = predict_price(get_model(), X)
+        zrow = zips.loc[zipcode]
+
+        st.divider()
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Estimated price", money(price))
+        m2.metric("Likely range (80%)", f"{money(low)} – {money(high)}")
+        m3.metric("Price per sq ft", money(price / sqft_living),
+                  delta=f"{price / sqft_living - zrow.median_ppsf:+,.0f} vs zipcode median", delta_color="off")
+        for w in validate(house):
+            st.warning(w)
+        st.caption(f"Estimate at {sale_date:%B %Y} market prices. Zipcode {zipcode} median sale price: "
+                   f"{money(zrow.median_price)}.")
+
+        st.pydeck_chart(pdk.Deck(
+            map_style=None,
+            initial_view_state=pdk.ViewState(latitude=lat, longitude=lon, zoom=12),
+            layers=[pdk.Layer("ScatterplotLayer", data=pd.DataFrame({"lat": [lat], "lon": [lon]}),
+                              get_position="[lon, lat]", get_radius=120, get_fill_color=[244, 114, 48, 220])]))
+
+        with st.expander("Inputs sent to the model"):
+            st.dataframe(X.T.rename(columns={0: "value"}))
+
+# ---------------------------------------------------------------- insights
+elif page == "Market insights":
+    st.title("Market insights")
+    st.write("What drives house prices in King County, based on 21,613 sales from May 2014 to May 2015.")
+
+    st.subheader("Where housing is expensive")
+    sample = get_map_sample()
+    ppsf = sample.price / sample.sqft_living
+    t = ((np.log(ppsf) - np.log(120)) / (np.log(600) - np.log(120))).clip(0, 1)
+    light, dark = np.array([204, 227, 253]), np.array([14, 61, 126])
+    cols = (light[None, :] * (1 - t.to_numpy()[:, None]) + dark[None, :] * t.to_numpy()[:, None]).astype(int)
+    sample = sample.assign(r=cols[:, 0], g=cols[:, 1], b=cols[:, 2], ppsf=ppsf.round(0))
+    st.pydeck_chart(pdk.Deck(
+        map_style=None,
+        initial_view_state=pdk.ViewState(latitude=47.53, longitude=-122.1, zoom=8.6),
+        tooltip={"text": "${price}\n${ppsf} per sq ft\nzip {zipcode}"},
+        layers=[pdk.Layer("ScatterplotLayer", data=sample, get_position="[long, lat]", get_radius=180,
+                          get_fill_color="[r, g, b, 190]", pickable=True)]))
+    st.caption("6,000 sampled sales; darker = higher price per sq ft. Hover for details.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Location halves the error.** Without any location information the model explains 75% of "
+                    "price variation; with location, 92%.")
+        fig("location_ablation")
+    with c2:
+        st.markdown("**Zipcode matters as much as size.** Zipcode alone explains 53% of price variation; "
+                    "living area alone 46%.")
+        fig("zipcode_ppsf")
+
+    st.subheader("Prices by zipcode")
+    zt = zips.sort_values("median_price", ascending=False)[["median_price", "median_ppsf", "sales"]]
+    zt.columns = ["Median price ($)", "Median $ per sq ft", "Sales"]
+    st.dataframe(zt.style.format({"Median price ($)": "{:,.0f}", "Median $ per sq ft": "{:,.0f}"}),
+                 height=320)
+
+    st.subheader("Property features")
+    fig("property_vs_price")
+    st.subheader("The market moved during the year")
+    fig("monthly_market")
+    with st.expander("More charts: distributions, correlations, PCA"):
+        for n in ["price_distribution", "feature_distributions", "discrete_feature_counts",
+                  "correlation_heatmap", "price_map", "pca", "engineered_feature_correlation"]:
+            fig(n)
+
+# ---------------------------------------------------------------- performance
+elif page == "Model performance":
+    st.title("Model performance")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("R² (5-fold CV)", f"{META['cv_R2']:.3f}")
+    c2.metric("Average error (MAE)", money(META["cv_MAE_usd"]))
+    c3.metric("Average % error (MAPE)", f"{META['cv_MAPE_pct']:.1f}%")
+    c4.metric("R² on future sales", f"{META['time_test_R2']:.3f}", help="Trained up to Feb 2015, tested on Mar–May 2015")
+
+    st.subheader("Model comparison (same features, same 5 grouped folds)")
+    comp = pd.DataFrame([
+        ["Wide & Deep neural network (final)", 0.9215, 11.01],
+        ["NN + residual boosting", 0.9219, 10.95],
+        ["Stacked NN 80% + gradient boosting 20%", 0.9211, 10.92],
+        ["Linear (Ridge)", 0.9092, 11.81],
+        ["Plain MLP", 0.9080, 11.38],
+        ["NN with PCA inputs", 0.9072, 11.50],
+        ["Gradient boosting (HistGB)", 0.9025, 11.32],
+        ["Extra Trees", 0.8892, 11.51],
+        ["SVR", 0.8812, 11.19],
+        ["Random Forest", 0.8769, 11.83],
+    ], columns=["Model", "CV R²", "MAPE %"])
+    st.dataframe(comp, hide_index=True)
+    st.caption("On an identical train/test split, a separately tuned CatBoost model and this network were tied "
+               "(each won one of the two evaluation sets by about 0.005 R²).")
+
+    fig("model_comparison")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("Most important inputs")
+        fig("permutation_importance")
+    with c2:
+        st.subheader("How it does on newer sales")
+        fig("time_test_diagnostics")
+
+    st.subheader("How the model works")
+    st.markdown("""
+1. **Features:** cleaned property attributes, age and renovation, sale date, distances to Seattle, Bellevue,
+   Redmond and the airport, rotated coordinates, zipcode, and prices of the nearest comparable sales.
+2. **Network:** a *Wide & Deep* model. A linear layer captures the main effects and a two-layer neural network
+   (128 → 64 ReLU units, L2 weight decay, early stopping) learns the interactions. Five networks with different
+   random starts are averaged.
+3. **Target:** log of price, so the model minimises percentage error.
+4. **Validation:** 5-fold cross-validation grouped by house (repeat sales never split across folds), plus a
+   time-ordered test on the most recent months.
+""")
+
+# ---------------------------------------------------------------- about
+else:
+    st.title("About & limitations")
+    st.markdown("""
+**Problem statement.** Build a regression model that estimates housing prices from geographic, neighbourhood and
+property attributes; investigate the influence of location; identify the important predictors; and discuss the
+limits of using historical data in changing markets.
+
+**Data.** 21,613 house sales in King County, Washington, May 2014 – May 2015
+([Kaggle](https://www.kaggle.com/datasets/harlfoxem/housesalesprediction), CC0 public domain).
+
+### Limitations
+- **Prices are 2014–15 prices.** The model cannot know today's market. Even within that one year, price per
+  sq ft moved 11%, and a model trained on 2014 data under-priced spring-2015 homes by about 10%.
+- **Retrain regularly.** In a changing market, use recent sales and check accuracy on the newest month.
+- **No demographic or economic data** (schools, income, crime, interest rates). Location features stand in for
+  them only partly.
+- **Rare homes are harder.** Luxury, waterfront and very large homes have few sales to learn from, so their
+  estimates are less reliable.
+- **Assessor ratings are coarse.** Grade, condition and view may be out of date; interior quality isn't captured.
+
+*This estimate is for educational purposes and is not a property valuation.*
+""")
